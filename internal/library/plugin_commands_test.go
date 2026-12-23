@@ -114,3 +114,77 @@ func TestPluginSlashCommands(t *testing.T) {
 		t.Errorf("the user's own file went with the plugin: %v", err)
 	}
 }
+
+func releasePlugin(t *testing.T) string {
+	t.Helper()
+	src := filepath.Join(t.TempDir(), "release")
+	write(t, filepath.Join(src, ".claude-plugin/plugin.json"), `{"name":"release"}`)
+	write(t, filepath.Join(src, "skills/check/SKILL.md"), "---\nname: check\ndescription: Check the build\n---\nCheck it.\n")
+	return src
+}
+
+// An update can leave a plugin with just a command (#9206). Change its
+// text too: the previous command still on disk must not count as an update.
+func TestPluginUpdateToCommandsOnly(t *testing.T) {
+	h := sandbox(t)
+	pluginAgents(t, h)
+	src := releasePlugin(t)
+	command := filepath.Join(src, "commands/ship.md")
+	write(t, command, "Ship the build.\n")
+	ok(t)(InstallPlugins(src, nil, []string{"claude"}))
+	claude := filepath.Join(h, ".claude")
+	deployed := filepath.Join(claude, "commands/release/ship.md")
+	there(t, filepath.Join(claude, "skills/check/SKILL.md"))
+	there(t, deployed)
+
+	if err := os.Remove(filepath.Join(src, "skills/check/SKILL.md")); err != nil {
+		t.Fatal(err)
+	}
+	const updated = "Ship the signed build.\n"
+	write(t, command, updated)
+	ok(t)(UpdatePlugin("release"))
+	l := mustLoad(t)
+	p := l.plugin("release")
+	if p == nil || len(p.Commands) != 1 || p.Commands[0].Name != "release:ship" {
+		t.Fatalf("expected only release:ship after update, got %+v", p)
+	}
+	if len(p.Skills) != 0 || l.skill("check") != nil {
+		t.Error("the removed skill is still in the library")
+	}
+	for _, path := range []string{filepath.Join(pluginDir("release"), "commands/ship.md"), deployed} {
+		if got := read(t, path); got != updated {
+			t.Errorf("%s after update: got %q, want %q", path, got, updated)
+		}
+	}
+	gone(t, filepath.Join(claude, "skills/check/SKILL.md"))
+	ok(t)(RemovePlugin("release"))
+	gone(t, deployed)
+	gone(t, pluginDir("release"))
+}
+
+// A skipped skill makes the old empty check return a clash instead of
+// panicking. It must not prevent a usable command from being installed.
+func TestPluginCommandSurvivesSkillClash(t *testing.T) {
+	h := sandbox(t)
+	pluginAgents(t, h)
+	src := releasePlugin(t)
+	names := []string{"check", "release-check"}
+	for _, name := range names {
+		write(t, filepath.Join(skillDir(name), "SKILL.md"), "Mine\n")
+	}
+	if _, err := InstallPlugins(src, nil, []string{"claude"}); err == nil || !strings.Contains(err.Error(), "skill check") {
+		t.Fatalf("expected the conflicting skill to be named: %v", err)
+	}
+
+	write(t, filepath.Join(src, "commands/ship.md"), "Ship it.\n")
+	res := ok(t)(InstallPlugins(src, nil, []string{"claude"}))
+	if len(res.Skipped) != 1 || !strings.Contains(res.Skipped[0].Error, "skill check") {
+		t.Fatalf("expected only the skill to be skipped: %+v", res.Skipped)
+	}
+	there(t, filepath.Join(h, ".claude/commands/release/ship.md"))
+	for _, name := range names {
+		if got := read(t, filepath.Join(skillDir(name), "SKILL.md")); got != "Mine\n" {
+			t.Errorf("the existing skill %s changed: %q", name, got)
+		}
+	}
+}
